@@ -51,7 +51,7 @@ Subtypist_merge(
 
 \item{marker_assay}{Assay used for marker detection.}
 
-\item{cluster_assay}{Assay used for Seurat graph clustering in Seurat v4.}
+\item{cluster_assay}{Assay used for Seurat graph clustering.}
 
 \item{n_candidate_markers}{Number of candidate marker genes retained per cluster.}
 
@@ -59,13 +59,13 @@ Subtypist_merge(
 
 \item{min.diff}{Minimum expression-percent difference for specificity scoring.}
 
-\item{min.avg_log2FC}{Minimum average log2 fold change used by specificity scoring.}
+\item{min.avg_log2FC}{Minimum absolute average log2 fold change used by specificity scoring.}
 
 \item{logfc.threshold}{Log fold-change threshold for marker testing.}
 
 \item{prefix}{Prefix for Subtypist metadata columns.}
 
-\item{accelerated}{Whether to use accelerated marker detection in Seurat v5.}
+\item{accelerated}{Cache initial markers for identical cell groups across consecutive resolutions. Seurat 5/6 uses Presto for Wilcoxon tests in either mode when installed. Without Presto, acceleration uses caching only.}
 
 \item{algorithm}{Seurat clustering algorithm.}
 

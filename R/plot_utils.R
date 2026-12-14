@@ -21,6 +21,7 @@
 #' @param raster.dpi DPI for rasterized output.
 #' @param prefix Prefix for new metadata columns. Default is `"Subtypist"`.
 #' @param suffix A character suffix to append to the new annotation column names
+#' @param meta.prefix Prefix of phenotype metadata columns.
 #' @param select_index A named integer vector specifying which phenotype to select for each class (merged_cluster). Names should match cluster IDs in the `merged_cluster` column of the result table.
 #'
 #' @return A ggplot2 object.
@@ -33,90 +34,55 @@ Subtypist_Dimplot <- function(object=NULL,result.table=NULL,results.list=NULL,
                                 label.box = FALSE,repel = FALSE,cells.highlight = NULL,
                                 cols.highlight = '#DE2D26',sizes.highlight = 1,na.value = 'grey50',
                                 ncol = NULL,combine = TRUE,raster = NULL,raster.dpi = c(512, 512),prefix='Subtypist',suffix=NULL,select_index= NULL,meta.prefix='phenotypic_molecules_'){
-  if(!is.null(results.list)){
-    object <- results.list[['Object']]
-    result.table <- results.list[['result.table']]
-  }else{
-    if(is.null(object)){
-      stop("There is no Seurat object provided")
-    }
+  if (!is.null(results.list)) {
+    object <- results.list[["Object"]]
+    result.table <- results.list[["result.table"]]
   }
-  if(is.null(resolution)){
-    stop("Please provide the resolution at which annotations need to be added!")
-  }
-  if (!is.null(result.table)) {
-    keep_res <- c()
-    for (index in seq_along(resolution)) {
-      res_x <- resolution[index]
-      if (nrow(result.table[result.table$resolution == res_x, ]) == 0) {
-        warning(paste("The resolution", res_x, "has no result and will be skipped."))
-      } else {
-        keep_res <- c(keep_res, res_x)
-      }
-    }
-    resolution <- keep_res
-  }
-  if(is.null(result.table)){
-    if(show == "Result_clusterIndex"){column.name <- unlist(lapply(X=resolution,FUN=paste0("Combined_snn_res.",x)))}
-    if(show =="initial.clusterIndex"){column.name <- unlist(lapply(X=resolution,FUN=paste0("initial_cluster_",x)))}
-    if(show =="molecular_phenotype"){column.name <- unlist(lapply(X=resolution,FUN=function(x){.subtypist_cluster_column(prefix,x,suffix)}))}
-    for(index in 1:length(column.name)){
-      if(!column.name[index] %in% colnames(object@meta.data)){
-        cat("The resoluton of",x,"has no result.")
-        resolution <- resolution[-index]
-      }
-    }
-  }
-
-  Combined_Comlumn.name <- unlist(lapply(X=resolution,FUN=function(x){.subtypist_cluster_column(prefix,x,suffix)}))
-  for(index in 1:length(Combined_Comlumn.name)){
-    if (!Combined_Comlumn.name[index] %in% colnames(object@meta.data)){
-      cat("There is no result of the resolution of",Combined_Comlumn.name[index],"in this object!")
-      Combined_Comlumn.name <- Combined_Comlumn.name[-index]
-    }
-  }
-  plot <- NULL
-  if(show == "Result_clusterIndex"){
-    plot <- DimPlot(object=object,group.by=Combined_Comlumn.name,ncol=3,label = TRUE,label.size = 4,label.color = 'black',label.box = FALSE,repel = FALSE,cells.highlight = NULL,cols.highlight = '#DE2D26',sizes.highlight = 1,na.value = 'grey50',ncol = NULL,combine = TRUE,raster = NULL,raster.dpi = c(512, 512))
-  }
-
-  if(show =="initial.clusterIndex"){
-    if(is.list(result.table$initial_cluster)){
-      result.table$initial_cluster <- purrr::map_chr(result.table$initial_cluster,.f=~paste(.x,collapse=", "))
-    }
-    result.table <- result.table[c('resolution','merged_cluster','initial_cluster')]
-    Addmeta <- apply(
-      X = resolution,
-      FUN = function(x){
-        Combined_Comlumn.name <- paste0("Combined_snn_res.",x)
-        resmeta <- object@meta.data[Combined_Comlumn.name]
-        names(resmeta) <- 'Selected_resolution_Column'
-        resmeta$Selected_resolution_Column <- as.numeric(resmeta$Selected_resolution_Column)
-        resMarkersTable <- result.table[result.table$resolution==x,]
-        resmeta <- left_join(resmeta,resMarkersTable,by=c(Selected_resolution_Column='merged_cluster'))
-        names(resmeta[3]) <- paste0("initial_cluster_",x)
-        resmeta <- resmeta[3]
-        return(resmeta)
-      }
+  if (is.null(object)) stop("Please provide a Seurat object.")
+  if (!length(resolution)) stop("Please provide at least one resolution.")
+  show <- match.arg(show, c("Result_clusterIndex", "initial.clusterIndex", "molecular_phenotype"))
+  groups <- character()
+  for (r in unique(as.character(resolution))) {
+    cluster <- .subtypist_cluster_column(prefix, r, suffix)
+    group <- switch(show,
+      Result_clusterIndex = cluster,
+      initial.clusterIndex = paste0("initial_cluster_", r),
+      molecular_phenotype = paste0(meta.prefix, r)
     )
-    object@meta.data <- cbind(object@meta.data,Addmeta)
-    plot <- DimPlot(object=object,group.by=colnames(Addmeta),ncol=ncol,label = TRUE,label.size = 4,label.color = 'black',label.box = FALSE,repel = FALSE,cells.highlight = NULL,cols.highlight = '#DE2D26',sizes.highlight = 1,na.value = 'grey50',combine = TRUE,raster = NULL,raster.dpi = c(512, 512))
-  }
-  if(show =="molecular_phenotype"){
-    if(is.list(result.table$phenotypic_molecules)){
-      result.table$phenotypic_molecules <- purrr::map_chr(result.table$phenotypic_molecules,.f=~paste(.x, collapse = "/"))
-    }
-    molecular_phenotype.name <- lapply(X=resolution,FUN=function(x){return(paste0(meta.prefix,x))})
-    Addmeta <- lapply(X=resolution,FUN=function(x){
-      resmeta <- object@meta.data
-      if(!paste0(meta.prefix,x) %in% colnames(object@meta.data) & !is.null(result.table) & x %in% result.table$resolution){
-        object <- AddSubtypist(object = object,resolution = x,result.table = result.table,prefix=prefix,suffix = suffix,select_index = select_index)
-        resmeta <- cbind(resmeta,object[[paste0(meta.prefix,x)]])
+    metadata <- colnames(object[[]])
+    if (!group %in% metadata || (show == "molecular_phenotype" && !is.null(select_index))) {
+      rows <- if (!is.null(result.table)) result.table[as.character(result.table$resolution) == r, , drop = FALSE]
+      if (!cluster %in% metadata || is.null(rows) || !nrow(rows)) {
+        warning("Skipping resolution ", r, ": missing labels or results.")
+        next
       }
-      return(resmeta)
-    })
-    object@meta.data <- cbind(object@meta.data,Addmeta)
-    plot <- Seurat::DimPlot(object = object,group.by=unlist(molecular_phenotype.name),ncol=ncol,label = TRUE,label.size = 5)
+      if (show == "initial.clusterIndex") {
+        labels <- vapply(rows$initial_cluster, paste, collapse = ", ", FUN.VALUE = character(1))
+        object[[group]] <- labels[match(object[[cluster, drop = TRUE]], rows$merged_cluster)]
+      } else if (show == "molecular_phenotype") {
+        if (group %in% metadata) object[[group]] <- NULL
+        object <- AddSubtypist(object, resolution = r, result.table = rows,
+                               prefix = prefix, suffix = suffix, select_index = select_index,
+                               meta.prefix = meta.prefix)
+      }
+    }
+    if (show == "molecular_phenotype") {
+      labels <- as.character(object[[group, drop = TRUE]])
+      missing.label <- is.na(labels) | !nzchar(trimws(labels))
+      if (any(missing.label)) {
+        labels[missing.label] <- "Unassigned"
+        object[[group]] <- labels
+      }
+    }
+    groups <- c(groups, group)
   }
-  return(plot)
+  if (!length(groups)) stop("No matching resolution to plot.")
+
+  Seurat::DimPlot(
+    object, reduction = reduction, group.by = groups, ncol = ncol,
+    label = label, label.size = label.size, label.color = label.color,
+    label.box = label.box, repel = repel, cells.highlight = cells.highlight,
+    cols.highlight = cols.highlight, sizes.highlight = sizes.highlight,
+    na.value = na.value, combine = combine, raster = raster, raster.dpi = raster.dpi
+  )
 }

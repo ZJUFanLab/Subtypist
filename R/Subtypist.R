@@ -10,14 +10,14 @@
 #' @param by Resolution increment.
 #' @param max.steps Maximum number of merge steps per resolution.
 #' @param marker_assay Assay used for marker detection.
-#' @param cluster_assay Assay used for Seurat graph clustering in Seurat v4.
+#' @param cluster_assay Assay used for Seurat graph clustering.
 #' @param n_candidate_markers Number of candidate marker genes retained per cluster.
 #' @param min.pct.1 Minimum percent of cells expressing a marker in the cluster.
 #' @param min.diff Minimum expression-percent difference for specificity scoring.
-#' @param min.avg_log2FC Minimum average log2 fold change used by specificity scoring.
+#' @param min.avg_log2FC Minimum absolute average log2 fold change used by specificity scoring.
 #' @param logfc.threshold Log fold-change threshold for marker testing.
 #' @param prefix Prefix for Subtypist metadata columns.
-#' @param accelerated Whether to use accelerated marker detection in Seurat v5.
+#' @param accelerated Cache initial markers for identical cell groups across consecutive resolutions. Seurat 5/6 uses Presto for Wilcoxon tests in either mode when installed. Without Presto, acceleration uses caching only.
 #' @param algorithm Seurat clustering algorithm.
 #' @param tua Threshold used by Subtypist to classify a cluster as specific.
 #' @param verbose Whether to print progress.
@@ -94,32 +94,47 @@ Subtypist_merge <- function(object,
   if (!(is(object, "Seurat") || is(object, "SeuratObject"))) {
     stop("Error: Please input a Seurat or SeuratObject!")
   }
-  if (is.null(object@graphs)) {
-    stop("Error: Please run FindNeighbors before Subtypist_merge().")
-  }
   if (!marker_assay %in% names(object@assays)) {
     stop("Error: The assay selected by marker_assay is not in the object.")
   }
 
-  seurat.major <- substr(packageVersion("Seurat"), 1, 1)
-  if (seurat.major == "4") {
-    if (!length(object@assays[[object@active.assay]]@scale.data)) {
-      stop("Error: Please provide a Seurat object with scaled data.")
-    }
-  } else if (seurat.major == "5") {
-    if (!length(object@assays[[object@active.assay]]$scale.data)) {
-      stop("Error: Please provide a Seurat object with scaled data.")
-    }
-  } else {
+  seurat.major <- as.character(utils::packageVersion("Seurat")$major)
+  if (!seurat.major %in% c("4", "5", "6")) {
     stop("Unsupported Seurat major version: ", seurat.major)
   }
 
-  obj2 <- object
-  if (seurat.major == "4" && marker_assay == "SCT") {
-    obj2 <- Seurat::PrepSCTFindMarkers(object = obj2, verbose = FALSE)
+  # Keep the same graph when marker detection changes the default assay.
+  if (missing(cluster_assay) && seurat.major != "4") {
+    cluster_assay <- Seurat::DefaultAssay(object)
+  }
+  graph.name <- paste0(cluster_assay, "_snn")
+  if (!graph.name %in% names(object@graphs)) {
+    stop("Missing graph '", graph.name, "'. Check cluster_assay or run FindNeighbors().")
   }
 
-  clustertmp <- rep(FALSE, 100)
+  active <- object[[Seurat::DefaultAssay(object)]]
+  has.scaled <- if (inherits(active, "Assay5")) {
+    any(startsWith(SeuratObject::Layers(active), "scale.data"))
+  } else {
+    length(active@scale.data) > 0L
+  }
+  if (!has.scaled) stop("Error: Please provide a Seurat object with scaled data.")
+
+  obj2 <- object
+  if (inherits(obj2[[marker_assay]], "SCTAssay")) {
+    obj2 <- Seurat::PrepSCTFindMarkers(object = obj2, assay = marker_assay, verbose = FALSE)
+  }
+
+  if (accelerated && seurat.major != "4" && !requireNamespace("presto", quietly = TRUE)) {
+    warning("Presto is unavailable. Using marker caching only. To enable faster Wilcoxon tests, install immunogenomics/presto.", call. = FALSE)
+  }
+  # Join expression layers once for all resolutions, then restore the input assay on return.
+  joined <- inherits(obj2[[marker_assay]], "Assay5") &&
+    any(startsWith(SeuratObject::Layers(obj2[[marker_assay]]), "data."))
+  if (joined) obj2 <- SeuratObject::JoinLayers(obj2, assay = marker_assay, layers = "data")
+
+  track.steps <- return.diagnostics || termination.mode == "elbow"
+  marker.cache <- if (accelerated) list() else NULL
   results <- data.frame()
   step.history <- data.frame()
   elbow.table <- data.frame()
@@ -131,12 +146,13 @@ Subtypist_merge <- function(object,
 
     obj2 <- Seurat::FindClusters(
       object = obj2,
+      graph.name = graph.name,
       resolution = i.resolution,
       verbose = FALSE,
       algorithm = algorithm
     )
 
-    column <- paste(obj2@active.assay, "_snn_res.", as.character(i.resolution), sep = "")
+    column <- paste0(graph.name, "_res.", i.resolution)
     if (algorithm == 4) {
       obj2@meta.data[[column]] <- as.numeric(obj2@meta.data[[column]]) - 1
       Seurat::Idents(obj2) <- obj2@meta.data[[column]]
@@ -162,12 +178,6 @@ Subtypist_merge <- function(object,
       )
       next
     }
-    if (clustertmp[clusterNum]) {
-      last.resolution <- c(last.resolution, i.resolution)
-    }
-    last.resolution <- list()
-    last.resolution <- c(last.resolution, i.resolution)
-
     if (verbose) {
       cat(
         "Now calculate resolution:", i.resolution,
@@ -176,7 +186,6 @@ Subtypist_merge <- function(object,
       )
     }
 
-    clustertmp[clusterNum] <- TRUE
     tmp <- rep(FALSE, clusterNum)
     steps <- 0
     stop.reason <- NA_character_
@@ -198,9 +207,10 @@ Subtypist_merge <- function(object,
           min.avg_log2FC = min.avg_log2FC,
           logfc.threshold = logfc.threshold,
           regulation = regulation,
-          accelerated = accelerated,
+          marker.cache = marker.cache,
           seurat.major = seurat.major
         )
+        marker.cache <- marker.res$cache
         Allmarkers_top <- marker.res$Allmarkers_top
         resMarker <- marker.res$resMarker
 
@@ -212,7 +222,7 @@ Subtypist_merge <- function(object,
         for (i in seq_len(clusterNum)) mergedNodes[[i]] <- list(i)
       }
 
-      if (steps == 0) {
+      if (steps == 0 && track.steps) {
         step.history <- rbind(
           step.history,
           .diagnostic_step_row(
@@ -230,6 +240,8 @@ Subtypist_merge <- function(object,
             stop.reason = NA_character_
           )
         )
+      }
+      if (steps == 0 && termination.mode == "elbow") {
         state.history[[as.character(steps)]] <- .diagnostic_save_state(
           object = obj2,
           Newcolumn = Newcolumn,
@@ -279,6 +291,12 @@ Subtypist_merge <- function(object,
       cluster.min <- Index.min - 1
       cluster.max <- Index.max - 1
 
+      # Keep the last valid partition: one cluster has no comparison group.
+      if (clusterNum == 2) {
+        stop.reason <- "two_clusters_remaining"
+        break
+      }
+
       obj2 <- .updateSeuratObj(
         obj = obj2,
         column = Newcolumn,
@@ -306,14 +324,6 @@ Subtypist_merge <- function(object,
         break
       }
 
-      if (clusterNum == 2) {
-        stop.reason <- "single_cluster_after_merge"
-        if (verbose) {
-          cat(paste0("Resolution ", i.resolution, " produced a single cluster; stopping this resolution."))
-        }
-        break
-      }
-
       newMarkers_top <- .diagnostic_find_merged_markers(
         obj = obj2,
         column = column,
@@ -326,34 +336,14 @@ Subtypist_merge <- function(object,
         min.avg_log2FC = min.avg_log2FC,
         logfc.threshold = logfc.threshold,
         regulation = regulation,
-        accelerated = accelerated,
         seurat.major = seurat.major
       )
 
-      if (accelerated && seurat.major == "5") {
-        Allmarkers_top <- newMarkers_top
-        resMarker <- data.frame()
-        for (cluster in 0:(clusterNum - 1)) {
-          cluster_top_with_score <- getSpecificity_score(
-            Allmarkers_top[Allmarkers_top$cluster == cluster, ],
-            min.pct.1 = min.pct.1,
-            min.diff = min.diff,
-            min.avg_log2FC = min.avg_log2FC,
-            regulation = regulation
-          )
-          resMarker <- rbind(resMarker, cluster_top_with_score)
-        }
-      } else {
-        resMarker <- .updateMarkerlist(
-          resMarker,
-          combined.min = cluster.min,
-          combined.max = cluster.max,
-          newMarkers_top,
-          clusterNum
-        )
-      }
+      resMarker <- .updateMarkerlist(
+        resMarker, cluster.min, cluster.max, newMarkers_top, clusterNum
+      )
 
-      tmp <- .updateState(tmp, Index.min, Index.max, resMarker[resMarker$cluster == cluster.min, ])
+      tmp <- .updateState(tmp, Index.min, Index.max, resMarker, tua = tua)
       M <- .updateDistanceMatrix(
         M = M,
         Index.min = Index.min,
@@ -368,6 +358,7 @@ Subtypist_merge <- function(object,
       steps <- steps + 1
       clusterNum <- clusterNum - 1
 
+      if (!track.steps) next
       step.history <- rbind(
         step.history,
         .diagnostic_step_row(
@@ -385,16 +376,16 @@ Subtypist_merge <- function(object,
           stop.reason = NA_character_
         )
       )
-      state.history[[as.character(steps)]] <- .diagnostic_save_state(
-        object = obj2,
-        Newcolumn = Newcolumn,
-        resMarker = resMarker,
-        mergedNodes = mergedNodes,
-        clusterNum = clusterNum,
-        tmp = tmp
-      )
 
       if (termination.mode == "elbow") {
+        state.history[[as.character(steps)]] <- .diagnostic_save_state(
+          object = obj2,
+          Newcolumn = Newcolumn,
+          resMarker = resMarker,
+          mergedNodes = mergedNodes,
+          clusterNum = clusterNum,
+          tmp = tmp
+        )
         current.history <- step.history[step.history$resolution == i.resolution, ]
         elbow.result <- .diagnostic_elbow_reached(
           step.history = current.history,
@@ -496,6 +487,7 @@ Subtypist_merge <- function(object,
     }
   }
 
+  if (joined) obj2[[marker_assay]] <- object[[marker_assay]]
   reslist <- list(
     Object = obj2,
     result.table = results
@@ -770,9 +762,6 @@ Subtypist_merge <- function(object,
     if (is.null(baseline)) next
     names(baseline) <- sub.cells
 
-    if (seurat.major == "4" && marker_assay == "SCT") {
-      sub.obj <- Seurat::PrepSCTFindMarkers(object = sub.obj, verbose = FALSE)
-    }
     stability.prefix <- paste0("elbow_stability_", b, "_")
     stability.col <- .subtypist_cluster_column(stability.prefix, resolution)
     result <- tryCatch(Subtypist_merge(
@@ -992,11 +981,8 @@ Subtypist_merge <- function(object,
 
   tryCatch(
     {
-      if (is.null(assay)) {
-        Seurat::FindMarkers(obj, ident.1 = ident.1, ...)
-      } else {
-        Seurat::FindMarkers(obj, ident.1 = ident.1, assay = assay, ...)
-      }
+      # Seurat dispatches Wilcoxon to Presto while retaining its own fold changes.
+      Seurat::FindMarkers(obj, ident.1 = ident.1, assay = assay, test.use = "wilcox", ...)
     },
     error = function(e) {
       stop(
@@ -1011,6 +997,13 @@ Subtypist_merge <- function(object,
   )
 }
 
+.candidate_markers <- function(markers, regulation, n) {
+  if (regulation == "down") {
+    markers <- dplyr::filter(markers, avg_log2FC < 0)
+  }
+  dplyr::slice_max(markers, order_by = abs(avg_log2FC), n = n)
+}
+
 .diagnostic_find_initial_markers <- function(obj,
                                              column,
                                              marker_assay,
@@ -1020,84 +1013,43 @@ Subtypist_merge <- function(object,
                                              min.avg_log2FC,
                                              logfc.threshold,
                                              regulation,
-                                             accelerated,
+                                             marker.cache,
                                              seurat.major) {
-  only.pos <- (regulation == "up")
-  idents.all <- sort(unique(Seurat::Idents(object = obj)))
+  ids <- Seurat::Idents(obj)
+  groups <- split(names(ids), ids, drop = TRUE)
+  next.cache <- if (!is.null(marker.cache)) list() else NULL
+  markers <- vector("list", length(groups))
 
-  if (seurat.major == "5" && accelerated) {
-    obj_join_layers <- SeuratObject::JoinLayers(obj)
-    all.markers <- presto::wilcoxauc(X = obj_join_layers, group.by = column, verbose = FALSE)
-    all.markers <- all.markers %>% dplyr::filter(pct_in >= 0.1)
-    all.markers$pct_in <- all.markers$pct_in / 100
-    all.markers$pct_out <- all.markers$pct_out / 100
-    colnames(all.markers) <- c(
-      "gene", "cluster", "avgExpr", "avg_log2FC", "statistic", "auc",
-      "p_val", "p_val_adj", "pct.1", "pct.2"
-    )
-    all.markers <- all.markers[, c("cluster", "gene", "p_val", "avg_log2FC", "pct.1", "pct.2", "p_val_adj")]
-    if (only.pos) all.markers <- subset(all.markers, avg_log2FC > 0)
-  } else {
-    obj_for_markers <- obj
-    if (seurat.major == "5") {
-      obj_for_markers <- SeuratObject::JoinLayers(obj)
+  for (i in seq_along(groups)) {
+    ident <- names(groups)[i]
+    cells <- groups[[i]]
+    # The first cell locates a candidate. Only identical membership permits reuse.
+    cached <- marker.cache[[cells[1]]]
+    if (identical(cached$cells, cells)) {
+      top <- cached$top
+    } else {
+      found <- .diagnostic_findmarkers_context(
+        obj, ident.1 = ident,
+        context = paste0("diagnostic initial markers; column=", column),
+        only.pos = regulation == "up", assay = marker_assay,
+        min.pct = min(0.1, min.pct.1), verbose = FALSE,
+        logfc.threshold = if (seurat.major == "4") 0.1 else logfc.threshold
+      )
+      found$gene <- rownames(found)
+      top <- .candidate_markers(found, regulation, n_candidate_markers)
     }
-    all.markers <- data.frame()
-    for (ident in idents.all) {
-      if (seurat.major == "4") {
-        i.markers <- .diagnostic_findmarkers_context(
-          obj_for_markers,
-          ident.1 = ident,
-          context = paste0("diagnostic initial markers; column=", column),
-          only.pos = only.pos,
-          min.pct = 0.1,
-          verbose = FALSE,
-          logfc.threshold = 0.1
-        )
-      } else {
-        i.markers <- .diagnostic_findmarkers_context(
-          obj_for_markers,
-          ident.1 = ident,
-          context = paste0("diagnostic initial markers; column=", column),
-          only.pos = only.pos,
-          assay = marker_assay,
-          min.pct = 0.1,
-          verbose = FALSE,
-          logfc.threshold = logfc.threshold
-        )
-      }
-      i.markers$cluster <- ident
-      i.markers$gene <- rownames(i.markers)
-      all.markers <- rbind(all.markers, i.markers)
-    }
+    if (!is.null(next.cache)) next.cache[[cells[1]]] <- list(cells = cells, top = top)
+    top$cluster <- rep(as.numeric(ident), nrow(top))
+    markers[[i]] <- top
   }
+  Allmarkers_top <- dplyr::bind_rows(markers)
 
-  Allmarkers_top <- all.markers %>%
-    dplyr::group_by(cluster) %>%
-    dplyr::slice_max(order_by = abs(avg_log2FC), n = n_candidate_markers)
+  scored <- lapply(markers, getSpecificity_score,
+                   min.pct.1 = min.pct.1, min.diff = min.diff,
+                   min.avg_log2FC = min.avg_log2FC, regulation = regulation)
+  resMarker <- do.call(rbind, scored)
 
-  if (seurat.major == "4") {
-    Allmarkers_top$cluster <- suppressWarnings(as.numeric(as.character(Allmarkers_top$cluster)))
-    if (any(is.na(Allmarkers_top$cluster))) {
-      Allmarkers_top$cluster <- as.numeric(levels(Allmarkers_top$cluster))[Allmarkers_top$cluster]
-    }
-  } else {
-    Allmarkers_top$cluster <- as.numeric(as.character(Allmarkers_top$cluster))
-  }
-
-  resMarker <- data.frame()
-  for (cluster in sort(unique(Allmarkers_top$cluster))) {
-    cluster_top_with_score <- getSpecificity_score(
-      Allmarkers_top[Allmarkers_top$cluster == cluster, ],
-      min.pct.1 = min.pct.1,
-      min.diff = min.diff,
-      min.avg_log2FC = min.avg_log2FC,
-      regulation = regulation
-    )
-    resMarker <- rbind(resMarker, cluster_top_with_score)
-  }
-
-  list(Allmarkers_top = Allmarkers_top, resMarker = resMarker)
+  list(Allmarkers_top = Allmarkers_top, resMarker = resMarker, cache = next.cache)
 }
 
 .diagnostic_find_merged_markers <- function(obj,
@@ -1111,37 +1063,12 @@ Subtypist_merge <- function(object,
                                             min.avg_log2FC,
                                             logfc.threshold,
                                             regulation,
-                                            accelerated,
                                             seurat.major) {
   only.pos <- (regulation == "up")
 
-  if (seurat.major == "5" && accelerated) {
-    obj_join_layers <- SeuratObject::JoinLayers(obj)
-    all.markers <- presto::wilcoxauc(X = obj_join_layers, group.by = Newcolumn, verbose = FALSE)
-    all.markers <- all.markers %>% dplyr::filter(pct_in >= 0.1)
-    all.markers$pct_in <- all.markers$pct_in / 100
-    all.markers$pct_out <- all.markers$pct_out / 100
-    colnames(all.markers) <- c(
-      "gene", "cluster", "avgExpr", "avg_log2FC", "statistic", "auc",
-      "p_val", "p_val_adj", "pct.1", "pct.2"
-    )
-    all.markers <- all.markers[, c("cluster", "gene", "p_val", "avg_log2FC", "pct.1", "pct.2", "p_val_adj")]
-    if (only.pos) all.markers <- subset(all.markers, avg_log2FC > 0)
-    all.markers <- all.markers %>%
-      dplyr::group_by(cluster) %>%
-      dplyr::slice_max(order_by = abs(avg_log2FC), n = n_candidate_markers)
-    all.markers$cluster <- as.numeric(all.markers$cluster)
-    return(all.markers)
-  }
-
-  obj_for_markers <- obj
-  if (seurat.major == "5") {
-    obj_for_markers <- SeuratObject::JoinLayers(obj)
-  }
-  Seurat::Idents(obj_for_markers) <- Newcolumn
   if (seurat.major == "4") {
     newCluster_marker <- .diagnostic_findmarkers_context(
-      obj_for_markers,
+      obj,
       ident.1 = cluster.min,
       context = paste0("diagnostic merged markers; column=", column, "; Newcolumn=", Newcolumn),
       ident.2 = NULL,
@@ -1151,7 +1078,7 @@ Subtypist_merge <- function(object,
     )
   } else {
     newCluster_marker <- .diagnostic_findmarkers_context(
-      obj_for_markers,
+      obj,
       ident.1 = cluster.min,
       context = paste0("diagnostic merged markers; column=", column, "; Newcolumn=", Newcolumn),
       ident.2 = NULL,
@@ -1162,8 +1089,8 @@ Subtypist_merge <- function(object,
       logfc.threshold = logfc.threshold
     )
   }
-  newMarkers_top <- newCluster_marker %>%
-    dplyr::slice_max(order_by = abs(avg_log2FC), n = n_candidate_markers)
+  newCluster_marker$gene <- rownames(newCluster_marker)
+  newMarkers_top <- .candidate_markers(newCluster_marker, regulation, n_candidate_markers)
   newMarkers_top <- getSpecificity_score(
     newMarkers_top,
     min.pct.1 = min.pct.1,
@@ -1171,6 +1098,5 @@ Subtypist_merge <- function(object,
     min.avg_log2FC = min.avg_log2FC,
     regulation = regulation
   )
-  newMarkers_top$gene <- rownames(newMarkers_top)
   newMarkers_top
 }

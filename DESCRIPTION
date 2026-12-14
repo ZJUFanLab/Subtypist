@@ -1,7 +1,7 @@
 Package: Subtypist
 Type: Package
 Title: Identify subtype for Single-cell Transcriptomics (Title Case)
-Version: 1.0
+Version: 1.1.0
 Authors@R: c(
     person("Yue", "Yao", email = "yuey@zju.edu.cn", role = c("aut", "cre"), comment = c(ORCID = "0009-0004-1826-1468")),
     person("Xin", "Shao", email = "xin_shao@zju.edu.cn", role = "aut", comment = c(ORCID = "0000-0002-1928-3878"))
@@ -27,5 +27,6 @@ Depends:
     R (>= 3.5)
 Suggests: 
     knitr,
+    presto,
     rmarkdown
 VignetteBuilder: knitr

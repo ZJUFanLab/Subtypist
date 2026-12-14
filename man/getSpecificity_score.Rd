@@ -7,8 +7,9 @@
 getSpecificity_score(
   markers_top,
   min.pct.1 = 0.1,
-  min.diff = 0,
-  min.avg_log2FC = 0.5
+  min.diff = 0.5,
+  min.avg_log2FC = 0.5,
+  regulation = c("up", "down", "both")
 )
 }
 \arguments{
@@ -16,9 +17,11 @@ getSpecificity_score(
 
 \item{min.pct.1}{Minimum percent of cells expressing the gene in the cluster.}
 
-\item{min.diff}{Minimum difference in expression percent between clusters.}
+\item{min.diff}{Minimum absolute difference in expression percent between clusters.}
 
-\item{min.avg_log2FC}{Minimum average log2 fold change for marker selection.}
+\item{min.avg_log2FC}{Minimum absolute average log2 fold change.}
+
+\item{regulation}{Marker regulation direction: up, down, or both.}
 }
 \value{
 return a specificity score

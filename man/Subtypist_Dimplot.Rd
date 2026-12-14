@@ -27,7 +27,7 @@ Subtypist_Dimplot(
   prefix = "Subtypist",
   suffix = NULL,
   select_index = NULL,
-  meta.prefix = "phenotypic molecules_"
+  meta.prefix = "phenotypic_molecules_"
 )
 }
 \arguments{
@@ -73,7 +73,9 @@ Subtypist_Dimplot(
 
 \item{suffix}{A character suffix to append to the new annotation column names}
 
-\item{select_index}{A named integer vector specifying which phenotype to select for each class (merge_cluster). Names should match cluster IDs in the \code{merge_cluster} column of the result table.}
+\item{meta.prefix}{Prefix of phenotype metadata columns.}
+
+\item{select_index}{A named integer vector specifying which phenotype to select for each class (merged_cluster). Names should match cluster IDs in the \code{merged_cluster} column of the result table.}
 }
 \value{
 A ggplot2 object.
